@@ -1,0 +1,692 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © nithinbanti
+//
+// 0DTE Key Levels + HTF Bias — v6
+// FIXES v6:
+//   • Sweep scan: replaced break+if chain with found_type==0 guard on every
+//     iteration so the FIRST match (most recent) wins — Pine v6 break inside
+//     nested if can silently fail; this approach is bullet-proof.
+//   • Debug row in table shows TF, bias, sweep-candle close & bars-ago for every TF
+//   • VIX row replaces RSI row
+//   • S5FD row uses amber/teal color visible on black backgrounds
+//   • ORB column removed; table is now 2 columns (TF | Sweep Bias)
+//   • Extra debug columns show sweep close price and bars-ago for transparency
+//@version=6
+indicator("0DTE Key Levels + Bias",
+          shorttitle="0DTE-NB", overlay=true,
+          max_lines_count=500, max_labels_count=500, max_boxes_count=100)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// I N P U T S
+// ══════════════════════════════════════════════════════════════════════════════
+g1 = "Key Levels – Premarket"
+show_pm  = input.bool(true,          "Show PM High / Low",  group=g1)
+col_pm_h = input.color(color.orange, "PM High Color",       group=g1)
+col_pm_l = input.color(color.orange, "PM Low Color",        group=g1)
+
+g2        = "Key Levels – 15-Min ORB"
+show_orb  = input.bool(true,          "Show ORB High / Low", group=g2)
+col_orb_h = input.color(color.purple, "ORB High Color",      group=g2)
+col_orb_l = input.color(color.purple, "ORB Low Color",       group=g2)
+
+g3       = "Key Levels – Prior Day"
+show_pd  = input.bool(true,        "Show PDH / PDL", group=g3)
+col_pd_h = input.color(color.blue, "PDH Color",      group=g3)
+col_pd_l = input.color(color.blue, "PDL Color",      group=g3)
+
+g4       = "Key Levels – 30-Day Range"
+show_30  = input.bool(true,         "Show 30-Day High / Low",             group=g4)
+col_30_h = input.color(color.teal,  "30D High Color",                     group=g4)
+col_30_l = input.color(color.teal,  "30D Low Color",                      group=g4)
+n_days   = input.int(30,            "Lookback Days", minval=1, maxval=252, group=g4)
+
+g5        = "Key Levels – Daily Gap"
+show_gap  = input.bool(true,           "Show Gap Levels",         group=g5)
+col_gap_s = input.color(color.yellow,  "Gap Start (Prior Close)", group=g5)
+col_gap_e = input.color(#FFEB3B,       "Gap End (Today Open)",    group=g5)
+
+g6         = "Display – Label Spacing"
+lbl_spread = input.int(22,    "Label Spread (bars)",   minval=5,    maxval=100,  group=g6)
+ovlp_pct   = input.float(0.1, "Overlap Threshold (%)", minval=0.01, maxval=2.0, step=0.01, group=g6)
+
+g7             = "HTF Bias Table"
+show_tbl       = input.bool(true,          "Show Bias Table",                                  group=g7)
+tbl_pos        = input.string("Top Right", "Table Position",
+                 options=["Top Right","Top Left","Bottom Right","Bottom Left"],                 group=g7)
+rth_only       = input.bool(true,  "RTH-only HTF sweeps (9:30–16:00 ET)", group=g7,
+                 tooltip="When ON, HTF sweep detection uses only Regular Trading Hours bars — matches how coach's indicator sees candles. When OFF, uses 24hr including pre/post market.")
+show_s5fd      = input.bool(true,  "Show S5FD Row",              group=g7)
+show_vix       = input.bool(true,  "Show VIX Row",               group=g7)
+show_debug     = input.bool(true,  "Show Debug (sweep details)",  group=g7,
+                 tooltip="Shows sweep candle close price and date for each TF. Verify the script matches your coach's bull/bear triangles.")
+sweep_lookback = input.int(50,     "Sweep Scan Lookback (bars)",  minval=5, maxval=200, group=g7,
+                 tooltip="How many HTF bars back to search for the most recent sweep candle.")
+
+g8         = "Entry Signal (9:30 – 10:30 ET)"
+show_entry = input.bool(true,  "Show Entry Signals",       group=g8)
+req_vol    = input.bool(false, "Require Volume > 20D Avg", group=g8)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// S E S S I O N   D E T E C T I O N
+// ══════════════════════════════════════════════════════════════════════════════
+TZ       = "America/New_York"
+in_pm    = not na(time(timeframe.period, "0400-0930", TZ))
+in_reg   = not na(time(timeframe.period, "0930-1600", TZ))
+in_orb   = not na(time(timeframe.period, "0930-0945", TZ))
+in_entry = not na(time(timeframe.period, "0930-1030", TZ))
+
+pm_start  = in_pm  and not in_pm[1]
+reg_start = in_reg and not in_reg[1]
+orb_end   = not in_orb and in_orb[1]
+
+// ══════════════════════════════════════════════════════════════════════════════
+// K E Y   L E V E L S   ( intraday — no security calls )
+// ══════════════════════════════════════════════════════════════════════════════
+// Track the bar index where today's premarket session started.
+// This anchors all drawn levels to a FIXED bar so they span the full day
+// (premarket + RTH) instead of drifting forward as new bars arrive.
+var int day_anchor = na
+if pm_start
+    day_anchor := bar_index
+// Fallback: if user loads script mid-day (no pm_start yet), anchor to
+// regular session start, or to 50 bars back as last resort.
+if na(day_anchor) and reg_start
+    day_anchor := bar_index
+if na(day_anchor)
+    day_anchor := bar_index - 50
+
+var float pm_h = na
+var float pm_l = na
+if pm_start
+    pm_h := high
+    pm_l := low
+else if in_pm
+    pm_h := na(pm_h) ? high : math.max(pm_h, high)
+    pm_l := na(pm_l) ? low  : math.min(pm_l, low)
+
+var float orb_h     = na
+var float orb_l     = na
+var float orb_h_fin = na
+var float orb_l_fin = na
+
+if reg_start
+    orb_h := high
+    orb_l := low
+else if in_orb
+    orb_h := na(orb_h) ? high : math.max(orb_h, high)
+    orb_l := na(orb_l) ? low  : math.min(orb_l, low)
+
+if orb_end
+    orb_h_fin := orb_h
+    orb_l_fin := orb_l
+
+orb_disp_h = in_orb ? orb_h : orb_h_fin
+orb_disp_l = in_orb ? orb_l : orb_l_fin
+
+var float sess_h = na
+var float sess_l = na
+var float pd_h   = na
+var float pd_l   = na
+
+if reg_start
+    if not na(sess_h)
+        pd_h := sess_h
+        pd_l := sess_l
+    sess_h := high
+    sess_l := low
+else if in_reg
+    sess_h := na(sess_h) ? high : math.max(sess_h, high)
+    sess_l := na(sess_l) ? low  : math.min(sess_l, low)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// H T F   S W E E P   S C A N   —   C O R R E C T   A L G O R I T H M
+//
+// KEY FIX: Instead of using break (which can be unreliable inside nested
+// if-blocks in Pine v6), we use a found_type==0 guard on every assignment.
+// This ensures the FIRST match (most recent sweep) is preserved and never
+// overwritten by later iterations.
+//
+// Array returned (7 elements):
+//   [0] bias code       0=NEUTRAL 1=BULLISH 2=BEARISH 3=BULL BROKEN 4=BEAR BROKEN
+//   [1] sweep_close     close price of the sweep candle found
+//   [2] bars_ago        Pine offset (1 = last closed bar, 2 = 2 bars before, etc.)
+//   [3] current_close   current bar close (bar[0]) for comparison
+//   [4] sweep_type      1=bull 2=bear 0=none (raw type before bias comparison)
+//   [5] sweep_high      high of the sweep candle (for display)
+//   [6] sweep_time      time (ms epoch) of the sweep candle — use to show date
+// ══════════════════════════════════════════════════════════════════════════════
+f_sweep_scan(int lb) =>
+    float[] a = array.new_float(7, 0.0)
+
+    // Use vars to accumulate result — guard with found_type==0 so first hit wins
+    int   found_type  = 0
+    float found_close = na
+    float found_high  = na
+    int   found_bars  = 0
+    int   found_time  = 0
+
+    int max_i = math.min(lb, 498)   // Pine series max offset safety cap
+    for i = 1 to max_i
+        if found_type == 0          // only process if we haven't found one yet
+            float h_i = high[i]
+            float l_i = low[i]
+            float c_i = close[i]
+            float h_p = high[i + 1]
+            float l_p = low[i + 1]
+
+            // Bull sweep: wicked below prior low, closed back above it
+            bool is_bull = l_i < l_p and h_i > l_p and c_i > l_p
+            // Bear sweep: wicked above prior high, closed back below it
+            bool is_bear = h_i > h_p and c_i < h_p
+
+            if is_bull
+                found_type  := 1
+                found_close := c_i
+                found_high  := h_i
+                found_bars  := i
+                found_time  := time[i]
+            else if is_bear
+                found_type  := 2
+                found_close := c_i
+                found_high  := h_i
+                found_bars  := i
+                found_time  := time[i]
+
+    // Compare current bar[0] close against the sweep candle's close
+    float cur_c = close
+    int   code  = 0
+
+    if found_type == 1
+        if cur_c >= found_close
+            code := 1   // BULLISH — holding above bull sweep close
+        else
+            code := 3   // BULL BROKEN — dropped below bull sweep close
+    else if found_type == 2
+        if cur_c <= found_close
+            code := 2   // BEARISH — holding below bear sweep close
+        else
+            code := 4   // BEAR BROKEN — reclaimed above bear sweep close
+
+    array.set(a, 0, code)
+    array.set(a, 1, nz(found_close, 0.0))
+    array.set(a, 2, found_bars)
+    array.set(a, 3, cur_c)
+    array.set(a, 4, found_type)
+    array.set(a, 5, nz(found_high, 0.0))
+    array.set(a, 6, found_time)
+    a
+
+// ── Daily: sweep + 30D levels + gap (RSI removed) ────────────────────────────
+f_daily(int lb) =>
+    float[] sw = f_sweep_scan(lb)
+    float[] a  = array.new_float(9)
+    array.set(a, 0, array.get(sw, 0))            // bias code
+    array.set(a, 1, ta.highest(high, 30)[1])     // 30D high
+    array.set(a, 2, ta.lowest(low,   30)[1])     // 30D low
+    array.set(a, 3, close[1])                    // prior close (gap start)
+    array.set(a, 4, open)                        // today open (gap end)
+    array.set(a, 5, array.get(sw, 1))            // sweep candle close
+    array.set(a, 6, array.get(sw, 2))            // bars ago
+    array.set(a, 7, array.get(sw, 4))            // sweep type (1=bull 2=bear)
+    array.set(a, 8, array.get(sw, 6))            // sweep time
+    a
+
+// ── Weekly: sweep only ───────────────────────────────────────────────────────
+f_weekly(int lb) =>
+    float[] sw = f_sweep_scan(lb)
+    float[] a  = array.new_float(4)
+    array.set(a, 0, array.get(sw, 0))   // bias code
+    array.set(a, 1, array.get(sw, 1))   // sweep candle close
+    array.set(a, 2, array.get(sw, 2))   // bars ago
+    array.set(a, 3, array.get(sw, 6))   // sweep time
+    a
+
+// ── 4hr / Monthly: sweep only ────────────────────────────────────────────────
+f_sweep_only(int lb) =>
+    float[] sw = f_sweep_scan(lb)
+    float[] a  = array.new_float(4)
+    array.set(a, 0, array.get(sw, 0))   // bias code
+    array.set(a, 1, array.get(sw, 1))   // sweep candle close
+    array.set(a, 2, array.get(sw, 2))   // bars ago
+    array.set(a, 3, array.get(sw, 6))   // sweep time
+    a
+
+// ── Build RTH-only ticker for HTF sweeps (matches coach's visible bars) ─────
+// When rth_only is true, we ask TradingView to aggregate HTF bars using only
+// Regular Trading Hours data (9:30-16:00 ET for US equities). This makes our
+// 4hr and daily bars align with what appears on the user's RTH chart — the
+// same bars coach's indicator evaluates for sweeps.
+string htf_sym = rth_only
+     ? ticker.new(syminfo.prefix, syminfo.ticker, session.regular)
+     : syminfo.tickerid
+
+// ── 6 security calls ─────────────────────────────────────────────────────────
+da   = request.security(htf_sym,         "D",   f_daily(sweep_lookback),      lookahead=barmerge.lookahead_on)
+wa   = request.security(htf_sym,         "W",   f_weekly(sweep_lookback),     lookahead=barmerge.lookahead_off)
+h4a  = request.security(htf_sym,         "240", f_sweep_only(sweep_lookback), lookahead=barmerge.lookahead_off)
+moa  = request.security(htf_sym,         "M",   f_sweep_only(sweep_lookback), lookahead=barmerge.lookahead_off)
+// S5FD: use close[0] because TradingView's daily S5FD bar labeled "today"
+// already represents the PRIOR trading day's closing breadth value — the index
+// does not update until after today's session closes. So close[0] IS the value
+// coach wants for next-day bias.
+s5fd_raw  = request.security("S5FD", "D", close, lookahead=barmerge.lookahead_on)
+vix_raw   = request.security("VIX",  "D", close, lookahead=barmerge.lookahead_on)
+
+// ── Unpack ───────────────────────────────────────────────────────────────────
+int   code_1d    = int(array.get(da, 0))
+float hi30       = array.get(da, 1)
+float lo30       = array.get(da, 2)
+float pd_c       = array.get(da, 3)
+float td_o       = array.get(da, 4)
+float dbg_1d_sc  = array.get(da, 5)      // sweep close (debug)
+int   dbg_1d_ago = int(array.get(da, 6)) // bars ago (debug)
+int   dbg_1d_typ = int(array.get(da, 7)) // sweep type
+int   dbg_1d_t   = int(array.get(da, 8)) // sweep time
+
+int   code_1w    = int(array.get(wa, 0))
+float dbg_1w_sc  = array.get(wa, 1)
+int   dbg_1w_ago = int(array.get(wa, 2))
+int   dbg_1w_t   = int(array.get(wa, 3))
+
+int   code_4h    = int(array.get(h4a, 0))
+float dbg_4h_sc  = array.get(h4a, 1)
+int   dbg_4h_ago = int(array.get(h4a, 2))
+int   dbg_4h_t   = int(array.get(h4a, 3))
+
+int   code_1m    = int(array.get(moa, 0))
+float dbg_1m_sc  = array.get(moa, 1)
+int   dbg_1m_ago = int(array.get(moa, 2))
+int   dbg_1m_t   = int(array.get(moa, 3))
+
+float gap_s   = pd_c
+float gap_e   = td_o
+bool  has_gap = not na(gap_s) and not na(gap_e) and gap_s != gap_e
+
+// ══════════════════════════════════════════════════════════════════════════════
+// B I A S   D E C O D E R S
+// ══════════════════════════════════════════════════════════════════════════════
+f_bias_str(int code) =>
+    string s = "NEUTRAL"
+    if code == 1
+        s := "BULLISH"
+    else if code == 2
+        s := "BEARISH"
+    else if code == 3
+        s := "BULL BROKEN"
+    else if code == 4
+        s := "BEAR BROKEN"
+    s
+
+f_bias_col(int code) =>
+    color c = color.gray
+    if code == 1
+        c := color.new(#00c853, 0)
+    else if code == 2
+        c := color.new(#d50000, 0)
+    else if code == 3
+        c := color.new(#ff6d00, 0)
+    else if code == 4
+        c := color.new(#00b0ff, 0)
+    c
+
+string bias_4h = f_bias_str(code_4h)
+string bias_1d = f_bias_str(code_1d)
+string bias_1w = f_bias_str(code_1w)
+string bias_1m = f_bias_str(code_1m)
+
+color col_4h = f_bias_col(code_4h)
+color col_1d = f_bias_col(code_1d)
+color col_1w = f_bias_col(code_1w)
+color col_1m = f_bias_col(code_1m)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// O V E R A L L   B I A S   +   I N D I C A T O R S
+// ══════════════════════════════════════════════════════════════════════════════
+is_bull(string b) => b == "BULLISH"  or b == "BEAR BROKEN"
+is_bear(string b) => b == "BEARISH" or b == "BULL BROKEN"
+
+bull_count = (is_bull(bias_4h) ? 1 : 0) + (is_bull(bias_1d) ? 1 : 0) + (is_bull(bias_1w) ? 1 : 0) + (is_bull(bias_1m) ? 1 : 0)
+bear_count = (is_bear(bias_4h) ? 1 : 0) + (is_bear(bias_1d) ? 1 : 0) + (is_bear(bias_1w) ? 1 : 0) + (is_bear(bias_1m) ? 1 : 0)
+
+// S5FD — close[0] of daily S5FD is already the prior session's value
+int    s5fd_val  = int(math.round(nz(s5fd_raw, 50)))
+string s5fd_str  = str.tostring(s5fd_val)
+// Visible amber/teal on black background
+color  s5fd_col  = na
+string s5fd_note = na
+if s5fd_val < 15
+    s5fd_col  := color.new(#00e5ff, 0)   // cyan — hard to go lower (oversold, bullish)
+    s5fd_note := "Oversold – hard to go lower"
+else if s5fd_val > 85
+    s5fd_col  := color.new(#ff6d00, 0)   // deep amber — hard to go higher (overbought, bearish)
+    s5fd_note := "Overbought – hard to go higher"
+else
+    s5fd_col  := color.new(#e0e0e0, 0)   // light gray — readable on black
+    s5fd_note := "Clear range"
+
+bool s5fd_blocks_bull = s5fd_val > 85
+bool s5fd_blocks_bear = s5fd_val < 15
+
+// VIX
+float  vix_val  = math.round(nz(vix_raw, 20) * 10) / 10
+string vix_str  = str.tostring(vix_val, "#.0")
+// Color scale: green <15 | yellow 15-20 | orange 20-25 | red 25-30 | dark red 30+
+color  vix_col  = na
+string vix_note = na
+if vix_val < 15
+    vix_col  := color.new(#00c853, 0)
+    vix_note := "Low – debit spreads"
+else if vix_val < 20
+    vix_col  := color.new(#e0e0e0, 0)
+    vix_note := "Normal – any structure"
+else if vix_val < 25
+    vix_col  := color.new(#ffd600, 0)
+    vix_note := "Elevated – credit spreads"
+else if vix_val < 30
+    vix_col  := color.new(#ff6d00, 0)
+    vix_note := "High – credit, size down"
+else
+    vix_col  := color.new(#d50000, 0)
+    vix_note := "Extreme – half size only"
+
+// Overall bias
+string overall_bias = na
+if bull_count >= 3 and not s5fd_blocks_bull
+    overall_bias := "LONG  ▲"
+else if bear_count >= 3 and not s5fd_blocks_bear
+    overall_bias := "SHORT ▼"
+else if bull_count >= 3 and s5fd_blocks_bull
+    overall_bias := "LONG? S5FD hi"
+else if bear_count >= 3 and s5fd_blocks_bear
+    overall_bias := "SHORT? S5FD lo"
+else
+    overall_bias := "MIXED/NO TRADE"
+
+color overall_col = na
+if bull_count >= 3 and not s5fd_blocks_bull
+    overall_col := color.new(#00c853, 0)
+else if bear_count >= 3 and not s5fd_blocks_bear
+    overall_col := color.new(#d50000, 0)
+else
+    overall_col := color.orange
+
+// ══════════════════════════════════════════════════════════════════════════════
+// E N T R Y   S I G N A L S   ( 9:30 – 10:30 ET )
+// ══════════════════════════════════════════════════════════════════════════════
+vol_ok = volume > ta.sma(volume, 20)
+
+var bool orb_bull_bo = false
+var bool orb_bear_bo = false
+
+if reg_start
+    orb_bull_bo := false
+    orb_bear_bo := false
+
+if not in_orb and not na(orb_h_fin) and not na(orb_l_fin)
+    if close > orb_h_fin
+        orb_bull_bo := true
+        orb_bear_bo := false
+    if close < orb_l_fin
+        orb_bear_bo := true
+        orb_bull_bo := false
+
+float tol = syminfo.mintick * 15
+
+bool bull_retest = orb_bull_bo and in_entry and low <= orb_h_fin + tol and close > orb_h_fin and low < low[1] and high > low[1] and close > low[1]
+bool bear_retest = orb_bear_bo and in_entry and high >= orb_l_fin - tol and close < orb_l_fin and high > high[1] and close < high[1]
+
+near(float lvl, float px) => not na(lvl) and math.abs(px - lvl) < syminfo.mintick * 60
+bool combo_bull = near(pm_h, low)  or near(pd_h, low)  or near(hi30, low)  or near(gap_s, close) or near(gap_e, close)
+bool combo_bear = near(pm_l, high) or near(pd_l, high) or near(lo30, high) or near(gap_s, close) or near(gap_e, close)
+
+bool htf_bull_ok = bull_count >= 3 and not s5fd_blocks_bull
+bool htf_bear_ok = bear_count >= 3 and not s5fd_blocks_bear
+bool vol_filter  = not req_vol or vol_ok
+
+bool long_signal  = show_entry and bull_retest and htf_bull_ok and vol_filter
+bool short_signal = show_entry and bear_retest and htf_bear_ok and vol_filter
+
+plotshape(long_signal,  title="Long Entry",  style=shape.labelup,   location=location.belowbar, color=#00c853, textcolor=color.white, text="▲ LONG",  size=size.normal)
+plotshape(short_signal, title="Short Entry", style=shape.labeldown, location=location.abovebar, color=#d50000, textcolor=color.white, text="▼ SHORT", size=size.normal)
+plotshape(long_signal  and combo_bull, title="Long Combo",  style=shape.triangleup,   location=location.belowbar, color=color.yellow, size=size.small)
+plotshape(short_signal and combo_bear, title="Short Combo", style=shape.triangledown, location=location.abovebar, color=color.yellow, size=size.small)
+
+alertcondition(long_signal,                 title="Long Entry",    message="0DTE LONG – ORB retest + HTF bull bias")
+alertcondition(short_signal,                title="Short Entry",   message="0DTE SHORT – ORB retest + HTF bear bias")
+alertcondition(long_signal  and combo_bull, title="Long Combo",    message="0DTE LONG COMBO – key level confluence!")
+alertcondition(short_signal and combo_bear, title="Short Combo",   message="0DTE SHORT COMBO – key level confluence!")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// L A B E L   O V E R L A P   D E T E C T I O N
+// ══════════════════════════════════════════════════════════════════════════════
+float[] lv_p = array.from(
+    show_pm              ? pm_h       : na,
+    show_pm              ? pm_l       : na,
+    show_orb             ? orb_disp_h : na,
+    show_orb             ? orb_disp_l : na,
+    show_pd              ? pd_h       : na,
+    show_pd              ? pd_l       : na,
+    show_30              ? hi30       : na,
+    show_30              ? lo30       : na,
+    show_gap and has_gap ? gap_s      : na,
+    show_gap and has_gap ? gap_e      : na)
+
+int[] lv_xoff = array.new_int(10, 0)
+float thresh   = close * ovlp_pct * 0.01
+int[] vidx     = array.new_int(0)
+
+for i = 0 to 9
+    if not na(array.get(lv_p, i))
+        array.push(vidx, i)
+
+int nv = array.size(vidx)
+if nv > 1
+    for i = 0 to nv - 2
+        for j = 0 to nv - i - 2
+            int a = array.get(vidx, j)
+            int b = array.get(vidx, j + 1)
+            if array.get(lv_p, a) > array.get(lv_p, b)
+                array.set(vidx, j, b)
+                array.set(vidx, j + 1, a)
+
+int slot = 0
+for i = 0 to nv - 1
+    int ci = array.get(vidx, i)
+    if i == 0
+        slot := 0
+    else
+        int pi   = array.get(vidx, i - 1)
+        float dp = math.abs(array.get(lv_p, ci) - array.get(lv_p, pi))
+        slot     := dp < thresh ? slot + 1 : 0
+    array.set(lv_xoff, ci, slot * lbl_spread)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// D R A W   K E Y   L E V E L S
+//
+// Each call-site owns its own persistent line + label via `var` in the function.
+// Lines are anchored to the current day's pm_start bar (`day_anchor`) so they
+// span the entire trading session (premarket 4 AM → RTH close 4 PM → extend right).
+// On a new day (pm_start fires), existing lines are DELETED and fresh ones are
+// created anchored to the new day's bar. Yesterday's levels don't linger.
+// ══════════════════════════════════════════════════════════════════════════════
+f_draw(float price, color col, string txt, bool enabled, int x_off) =>
+    var line  ln = na
+    var label lb = na
+
+    // On new-day reset (pm_start just fired), discard yesterday's drawings
+    // so they get recreated anchored to today's start.
+    if pm_start and not na(ln)
+        line.delete(ln)
+        label.delete(lb)
+        ln := na
+        lb := na
+
+    // Create when enabled and no line exists yet
+    if enabled and not na(price) and na(ln)
+        ln := line.new(day_anchor, price, bar_index, price,
+                       extend=extend.right, color=col,
+                       style=line.style_dashed, width=1)
+        lb := label.new(bar_index + 3 + x_off, price, txt,
+                        xloc=xloc.bar_index,
+                        color=color.new(col, 80), textcolor=col,
+                        style=label.style_label_left, size=size.small)
+
+    // Update price + keep label pinned to right edge; LEFT anchor stays fixed
+    if enabled and not na(price) and not na(ln)
+        line.set_y1(ln, price)
+        line.set_y2(ln, price)
+        line.set_x2(ln, bar_index)      // right end tracks current bar; extend.right handles beyond
+        label.set_y(lb, price)
+        label.set_x(lb, bar_index + 3 + x_off)
+        label.set_text(lb, txt)
+
+    // Clean up when user disables the level type
+    if not enabled and not na(ln)
+        line.delete(ln)
+        label.delete(lb)
+        ln := na
+        lb := na
+
+f_draw(pm_h,       col_pm_h,  "PM High  " + str.tostring(pm_h,       format.mintick), show_pm,              array.get(lv_xoff, 0))
+f_draw(pm_l,       col_pm_l,  "PM Low   " + str.tostring(pm_l,       format.mintick), show_pm,              array.get(lv_xoff, 1))
+f_draw(orb_disp_h, col_orb_h, "ORB High " + str.tostring(orb_disp_h, format.mintick), show_orb,             array.get(lv_xoff, 2))
+f_draw(orb_disp_l, col_orb_l, "ORB Low  " + str.tostring(orb_disp_l, format.mintick), show_orb,             array.get(lv_xoff, 3))
+f_draw(pd_h,       col_pd_h,  "PDH      " + str.tostring(pd_h,       format.mintick), show_pd,              array.get(lv_xoff, 4))
+f_draw(pd_l,       col_pd_l,  "PDL      " + str.tostring(pd_l,       format.mintick), show_pd,              array.get(lv_xoff, 5))
+f_draw(hi30,       col_30_h,  str.tostring(n_days) + "D High " + str.tostring(hi30, format.mintick), show_30, array.get(lv_xoff, 6))
+f_draw(lo30,       col_30_l,  str.tostring(n_days) + "D Low  " + str.tostring(lo30, format.mintick), show_30, array.get(lv_xoff, 7))
+f_draw(gap_s, col_gap_s, "Gap Start " + str.tostring(gap_s, format.mintick), show_gap and has_gap, array.get(lv_xoff, 8))
+f_draw(gap_e, col_gap_e, "Gap End   " + str.tostring(gap_e, format.mintick), show_gap and has_gap, array.get(lv_xoff, 9))
+
+// ══════════════════════════════════════════════════════════════════════════════
+// H T F   B I A S   T A B L E
+//
+// Columns: TF | Sweep Bias | (optional debug: Sweep Close | Bars Ago)
+// Rows:    4hr | Daily | Weekly | Monthly | S5FD | VIX | TODAY
+//
+// The debug columns are your "console.log" equivalent in Pine Script.
+// They show exactly which sweep candle was detected (its close price) and
+// how many bars ago it occurred on that timeframe — so you can cross-check
+// against the chart visually.
+// ══════════════════════════════════════════════════════════════════════════════
+int num_cols = show_debug ? 4 : 2   // TF | Bias | (Sweep Close | Bars Ago)
+
+tbl_position = switch tbl_pos
+    "Top Right"    => position.top_right
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+
+var table tbl = table.new(tbl_position, 4, 12,
+    bgcolor=color.new(#111111, 0), border_color=color.new(color.gray, 50), border_width=1,
+    frame_color=color.new(color.gray, 30), frame_width=1)
+
+f_cell(table t, int c, int r, string txt, color bg, color tc) =>
+    table.cell(t, c, r, txt, bgcolor=bg, text_color=tc, text_size=size.small)
+
+f_cell_dbg(table t, int c, int r, string txt) =>
+    table.cell(t, c, r, txt, bgcolor=color.new(#1e1e1e, 0), text_color=color.new(#888888, 0), text_size=size.tiny)
+
+color c_hdr = color.new(#2a2a2a, 0)
+color c_row = color.new(#1a1a1a, 0)
+color c_dim = color.new(#111111, 0)
+
+// Helper: format debug close price
+f_dbg_close(float sc) =>
+    sc > 0.0 ? str.tostring(math.round(sc * 100) / 100, "#.00") : "—"
+
+// Helper: convert sweep time to a short date string, e.g. "Apr 13"
+// Pine gives [i] as offset from current bar; we show DATE + (offset) for clarity
+f_dbg_date(int sweep_t, int ago, string tf_label) =>
+    string result = "not found"
+    if ago > 0 and sweep_t > 0
+        string mo = switch month(sweep_t)
+            1  => "Jan"
+            2  => "Feb"
+            3  => "Mar"
+            4  => "Apr"
+            5  => "May"
+            6  => "Jun"
+            7  => "Jul"
+            8  => "Aug"
+            9  => "Sep"
+            10 => "Oct"
+            11 => "Nov"
+            12 => "Dec"
+            => "?"
+        // For 4hr — show Mo DD HH:mm; Daily/Weekly/Monthly — show Mo DD
+        if tf_label == "4h"
+            int hr = hour(sweep_t)
+            int mn = minute(sweep_t)
+            string mn_s = mn < 10 ? "0" + str.tostring(mn) : str.tostring(mn)
+            result := mo + " " + str.tostring(dayofmonth(sweep_t)) + " " +
+                      str.tostring(hr) + ":" + mn_s
+        else if tf_label == "M"
+            result := mo + " " + str.tostring(year(sweep_t))
+        else
+            result := mo + " " + str.tostring(dayofmonth(sweep_t))
+    result
+
+if show_tbl and barstate.islast
+    // ── Header row ───────────────────────────────────────────────────────────
+    f_cell(tbl, 0, 0, "TF",         c_hdr, color.silver)
+    f_cell(tbl, 1, 0, "Sweep Bias", c_hdr, color.silver)
+    if show_debug
+        f_cell(tbl, 2, 0, "Swp Close", c_hdr, color.new(#888888, 0))
+        f_cell(tbl, 3, 0, "Swp Date",  c_hdr, color.new(#888888, 0))
+
+    // ── 4hr ──────────────────────────────────────────────────────────────────
+    f_cell(tbl, 0, 1, "4 Hr",  c_row, color.silver)
+    f_cell(tbl, 1, 1, bias_4h, color.new(col_4h, 20), color.white)
+    if show_debug
+        f_cell_dbg(tbl, 2, 1, f_dbg_close(dbg_4h_sc))
+        f_cell_dbg(tbl, 3, 1, f_dbg_date(dbg_4h_t, dbg_4h_ago, "4h"))
+
+    // ── Daily ─────────────────────────────────────────────────────────────────
+    f_cell(tbl, 0, 2, "Daily",  c_row, color.silver)
+    f_cell(tbl, 1, 2, bias_1d,  color.new(col_1d, 20), color.white)
+    if show_debug
+        f_cell_dbg(tbl, 2, 2, f_dbg_close(dbg_1d_sc))
+        f_cell_dbg(tbl, 3, 2, f_dbg_date(dbg_1d_t, dbg_1d_ago, "D"))
+
+    // ── Weekly ────────────────────────────────────────────────────────────────
+    f_cell(tbl, 0, 3, "Weekly",  c_row, color.silver)
+    f_cell(tbl, 1, 3, bias_1w,   color.new(col_1w, 20), color.white)
+    if show_debug
+        f_cell_dbg(tbl, 2, 3, f_dbg_close(dbg_1w_sc))
+        f_cell_dbg(tbl, 3, 3, f_dbg_date(dbg_1w_t, dbg_1w_ago, "W"))
+
+    // ── Monthly ───────────────────────────────────────────────────────────────
+    f_cell(tbl, 0, 4, "Monthly", c_row, color.silver)
+    f_cell(tbl, 1, 4, bias_1m,   color.new(col_1m, 20), color.white)
+    if show_debug
+        f_cell_dbg(tbl, 2, 4, f_dbg_close(dbg_1m_sc))
+        f_cell_dbg(tbl, 3, 4, f_dbg_date(dbg_1m_t, dbg_1m_ago, "M"))
+
+    int nr = 5
+
+    // ── S5FD ──────────────────────────────────────────────────────────────────
+    if show_s5fd
+        f_cell(tbl, 0, nr, "S5FD",    c_row, color.silver)
+        f_cell(tbl, 1, nr, s5fd_str,  color.new(#1e1e1e, 0), s5fd_col)
+        if show_debug
+            f_cell_dbg(tbl, 2, nr, s5fd_note)
+            f_cell_dbg(tbl, 3, nr, "")
+        nr := nr + 1
+
+    // ── VIX ───────────────────────────────────────────────────────────────────
+    if show_vix
+        f_cell(tbl, 0, nr, "VIX",    c_row, color.silver)
+        f_cell(tbl, 1, nr, vix_str,  color.new(#1e1e1e, 0), vix_col)
+        if show_debug
+            f_cell_dbg(tbl, 2, nr, vix_note)
+            f_cell_dbg(tbl, 3, nr, "")
+        nr := nr + 1
+
+    // ── Today Bias ────────────────────────────────────────────────────────────
+    f_cell(tbl, 0, nr, "TODAY",      c_hdr, color.white)
+    f_cell(tbl, 1, nr, overall_bias, color.new(overall_col, 10), color.white)
+    if show_debug
+        f_cell_dbg(tbl, 2, nr, str.tostring(bull_count) + "B  " + str.tostring(bear_count) + "R")
+        f_cell_dbg(tbl, 3, nr, "")
